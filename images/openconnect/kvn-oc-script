@@ -1,0 +1,39 @@
+#!/bin/bash
+# OpenConnect connection script
+# Called by openconnect when tunnel is established
+# Saves DNS and network info for kvn-ctl status
+
+set -e
+
+ENVF="/run/kvn/oc.env"
+
+# Save environment variables from openconnect
+{
+    for var in INTERNAL_IP4_DNS CISCO_DEF_DOMAIN CISCO_SPLIT_INC; do
+        val="${!var}"
+        [ -n "$val" ] && echo "$var=$val"
+    done
+    
+    # DNS servers
+    for dns in $INTERNAL_IP4_DNS; do
+        echo "DNS=$dns"
+    done
+    
+    # Domain
+    [ -n "$CISCO_DEF_DOMAIN" ] && echo "DOMAIN=$CISCO_DEF_DOMAIN"
+    
+    # Networks (split tunneling)
+    if [ -n "$CISCO_SPLIT_INC" ]; then
+        for i in $(seq 0 $((CISCO_SPLIT_INC - 1))); do
+            addr_var="CISCO_SPLIT_INC_${i}_ADDR"
+            mask_var="CISCO_SPLIT_INC_${i}_MASK"
+            masklen_var="CISCO_SPLIT_INC_${i}_MASKLEN"
+            addr="${!addr_var}"
+            masklen="${!masklen_var}"
+            [ -n "$addr" ] && [ -n "$masklen" ] && echo "NET=$addr/$masklen"
+        done
+    fi
+} > "$ENVF"
+
+# Run standard vpnc-script for routing setup
+exec /usr/share/vpnc-scripts/vpnc-script "$@"

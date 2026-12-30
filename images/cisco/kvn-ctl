@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""kvn-ctl — управление туннелем Cisco AnyConnect (IKEv2 / SSL) внутри контейнера клиента.
+
+Стандартный интерфейс kvn-hub:
+  kvn-ctl connect     — подключиться; логин, пароль (и опционально OTP) читаются из stdin
+  kvn-ctl disconnect  — отключиться и очистить клиентский сертификат из tmpfs
+  kvn-ctl status      — состояние в JSON (для панели и kvn-dns)
+  kvn-ctl probe       — состояние демона и список хостов из XML-профиля
+  kvn-ctl render      — скопировать XML-профиль в /run/kvn/profile/profile.xml (и перезапустить vpnagentd при изменении)
+
+Секреты: пароль и OTP передаются vpn CLI через pty и нигде не сохраняются.
+Клиентский сертификат и ключ копируются в tmpfs /run/kvn/certs/client только на время сессии.
+"""
+import ipaddress
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+from xml.sax.saxutils import escape as xml_escape
+
+CLIENT_DIR = "/kvn/client"
+RUN = "/run/kvn"
+PROFILE_DIR = os.path.join(RUN, "profile")
+CERT_DIR = os.path.join(RUN, "certs", "client")
+KEY_DIR = os.path.join(CERT_DIR, "private")
+CA_DIR = "/opt/.cisco/certificates/ca"
+LOG = os.path.join(RUN, "cisco.log")
+VPN_BIN = "/opt/cisco/anyconnect/bin/vpn"
+AGENT_BIN = "/opt/cisco/anyconnect/bin/vpnagentd"
+SHIM_LIB = "/usr/local/lib/libkvn_rename.so"
+PREFS_FILE = "/root/.anyconnect"
+
+
+def load_client():
+    path = os.path.join(CLIENT_DIR, "client.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def cisco_conf(client):
+    return client.get("cisco") or {}
+
+
+def ensure_dirs():
+    for d in (PROFILE_DIR, CERT_DIR, KEY_DIR, os.path.join(RUN, "root-cisco"), os.path.join(RUN, "logs"), CA_DIR):
+        os.makedirs(d, exist_ok=True)
+    os.chmod(RUN, 0o700)
+    os.chmod(KEY_DIR, 0o700)
+
+
+def agent_running():
+    return subprocess.run(["pgrep", "-x", "vpnagentd"], capture_output=True).returncode == 0
+
+
+def ensure_agent(restart=False):
+    if restart and agent_running():
+        subprocess.run(["pkill", "-TERM", "-x", "vpnagentd"], capture_output=True)
+        for _ in range(15):
+            if not agent_running():
+                break
+            time.sleep(0.2)
+        if agent_running():
+            subprocess.run(["pkill", "-KILL", "-x", "vpnagentd"], capture_output=True)
+            time.sleep(0.2)
+    if agent_running():
+        return True
+    env = dict(os.environ)
+    env["LD_PRELOAD"] = SHIM_LIB
+    subprocess.run([AGENT_BIN], env=env, capture_output=True)
+    for _ in range(25):
+        if agent_running():
+            time.sleep(0.5)
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def render_profile(client):
+    ensure_dirs()
+    cfg = cisco_conf(client)
+    src = ""
+    prof = cfg.get("profile", "")
+    if prof:
+        cand = os.path.join(CLIENT_DIR, prof)
+        if os.path.isfile(cand):
+            src = cand
+    elif os.path.isdir(CLIENT_DIR):
+        for name in sorted(os.listdir(CLIENT_DIR)):
+            if name.lower().endswith(".xml"):
+                cand = os.path.join(CLIENT_DIR, name)
+                if os.path.isfile(cand):
+                    src = cand
+                    break
+
+    # Удаляем посторонние .xml (например, скачанные с ASA), чтобы не было дубликатов хоста.
+    dst_name = os.path.basename(src) if src else "profile.xml"
+    changed = False
+    for name in os.listdir(PROFILE_DIR):
+        if name.lower().endswith(".xml") and name != dst_name:
+            try:
+                os.remove(os.path.join(PROFILE_DIR, name))
+                changed = True
+            except OSError:
+                pass
+
+    dst = os.path.join(PROFILE_DIR, dst_name)
+    if src:
+        new_bytes = open(src, "rb").read()
+        old_bytes = open(dst, "rb").read() if os.path.isfile(dst) else None
+        if old_bytes != new_bytes:
+            with open(dst, "wb") as fh:
+                fh.write(new_bytes)
+            os.chmod(dst, 0o644)
+            changed = True
+
+    if changed and agent_running():
+        ensure_agent(restart=True)
+    return [dst] if os.path.isfile(dst) else []
+
+
+def clear_certs():
+    for d in (KEY_DIR, CERT_DIR):
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
+def clear_kvn_ca():
+    if not os.path.isdir(CA_DIR):
+        return
+    for name in os.listdir(CA_DIR):
+        if name.startswith("kvn-ca-") and name.endswith(".pem"):
+            try:
+                os.remove(os.path.join(CA_DIR, name))
+            except OSError:
+                pass
+
+
+def install_certs(client):
+    ensure_dirs()
+    clear_certs()
+    clear_kvn_ca()
+    cfg = cisco_conf(client)
+    cert_rel = cfg.get("cert", "")
+    key_rel = cfg.get("key", "")
+    if cert_rel:
+        src = os.path.join(CLIENT_DIR, cert_rel)
+        if not os.path.isfile(src):
+            return f"Не найден файл сертификата: {cert_rel}"
+        text = open(src, encoding="utf-8", errors="replace").read()
+        blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
+        dst = os.path.join(CERT_DIR, "client.pem")
+        if blocks:
+            with open(dst, "w", encoding="utf-8") as fh:
+                fh.write(blocks[0].strip() + "\n")
+            os.chmod(dst, 0o644)
+            for idx, ca_blk in enumerate(blocks[1:], start=1):
+                ca_dst = os.path.join(CA_DIR, f"kvn-ca-{idx}.pem")
+                with open(ca_dst, "w", encoding="utf-8") as fh:
+                    fh.write(ca_blk.strip() + "\n")
+                os.chmod(ca_dst, 0o644)
+        else:
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o644)
+    if key_rel:
+        src = os.path.join(CLIENT_DIR, key_rel)
+        if not os.path.isfile(src):
+            return f"Не найден файл ключа сертификата: {key_rel}"
+        dst = os.path.join(KEY_DIR, "client.key")
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o600)
+    return ""
+
+
+def write_preferences(server, group, user):
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<AnyConnectPreferences>\n'
+        f'  <DefaultUser>{xml_escape(user)}</DefaultUser>\n'
+        '  <DefaultSecondUser></DefaultSecondUser>\n'
+        '  <ClientCertificateThumbprint></ClientCertificateThumbprint>\n'
+        '  <MultipleClientCertificateThumbprints></MultipleClientCertificateThumbprints>\n'
+        '  <ServerCertificateThumbprint></ServerCertificateThumbprint>\n'
+        f'  <DefaultHostName>{xml_escape(server)}</DefaultHostName>\n'
+        f'  <DefaultHostAddress>{xml_escape(server)}</DefaultHostAddress>\n'
+        f'  <DefaultGroup>{xml_escape(group)}</DefaultGroup>\n'
+        '  <ProxyHost></ProxyHost>\n'
+        '  <ProxyPort></ProxyPort>\n'
+        '  <SDITokenType>none</SDITokenType>\n'
+        '  <ControllablePreferences></ControllablePreferences>\n'
+        '</AnyConnectPreferences>\n'
+    )
+    with open(PREFS_FILE, "w", encoding="utf-8") as fh:
+        fh.write(xml)
+    os.chmod(PREFS_FILE, 0o600)
+
+
+def vpn_cmd(*args, timeout=15):
+    try:
+        p = subprocess.run([VPN_BIN, *args], capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, str(exc)
+
+
+def tun_iface_and_addr():
+    for dev in ("cscotun0", "tun0"):
+        p = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", dev], capture_output=True, text=True)
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", p.stdout)
+        if m:
+            return dev, m.group(1)
+    return "", ""
+
+
+def iface_nets(dev):
+    if not dev:
+        return []
+    p = subprocess.run(["ip", "-4", "route", "show", "dev", dev], capture_output=True, text=True)
+    nets = []
+    for line in p.stdout.splitlines():
+        tok = line.split()[0] if line.split() else ""
+        try:
+            n = ipaddress.ip_network(tok, strict=False)
+        except ValueError:
+            continue
+        nets.append(str(n))
+    return sorted(set(nets))
+
+
+def ensure_forward_rules(dev="cscotun0"):
+    if not dev:
+        return
+    # MASQUERADE на туннельном интерфейсе
+    nat_chk = ["iptables", "-t", "nat", "-C", "POSTROUTING", "-o", dev, "-j", "MASQUERADE"]
+    if subprocess.run(nat_chk, capture_output=True).returncode != 0:
+        subprocess.run(["iptables", "-t", "nat", "-A", "POSTROUTING", "-o", dev, "-j", "MASQUERADE"],
+                       capture_output=True)
+
+    # Правила FORWARD на позиции 1, 2, 3 — выше цепочки ciscovpn, которую добавляет AnyConnect.
+    fwd_rules = [
+        ["-m", "comment", "--comment", "KVN-GUARD"],
+        ["-o", dev, "-j", "ACCEPT"],
+        ["-i", dev, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+    ]
+    for rule in fwd_rules:
+        while subprocess.run(["iptables", "-D", "FORWARD", *rule], capture_output=True).returncode == 0:
+            pass
+    for pos, rule in enumerate(fwd_rules, start=1):
+        subprocess.run(["iptables", "-I", "FORWARD", str(pos), *rule], capture_output=True)
+
+
+def parse_stats():
+    _, out = vpn_cmd("stats", timeout=10)
+    dns = []
+    domain = ""
+    for line in out.splitlines():
+        m = re.match(r"\s*DNS Servers:\s*(.+)", line)
+        if m:
+            for tok in re.split(r"[\s,]+", m.group(1).strip()):
+                if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", tok):
+                    dns.append(tok)
+        m = re.match(r"\s*Default Domain:\s*(.+)", line)
+        if m:
+            val = m.group(1).strip()
+            if val and val.lower() not in ("not available", "none"):
+                domain = val
+    return dns, domain
+
+
+def parse_dns_and_domain():
+    dns, domain = parse_stats()
+    if (not dns or not domain) and os.path.isfile("/etc/resolv.conf"):
+        res_dns = []
+        res_dom = ""
+        try:
+            with open("/etc/resolv.conf", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0] == "nameserver":
+                        ip = parts[1]
+                        if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip) and ip != "127.0.0.11":
+                            if ip not in res_dns:
+                                res_dns.append(ip)
+                    elif len(parts) >= 2 and parts[0] == "domain" and not res_dom:
+                        cand = parts[1].strip(".")
+                        if cand:
+                            res_dom = cand
+                    elif len(parts) >= 2 and parts[0] == "search" and not res_dom:
+                        for item in parts[1:]:
+                            if item and not item.startswith("."):
+                                res_dom = item.strip(".")
+                                break
+        except OSError:
+            pass
+        if not dns:
+            dns = res_dns
+        if not domain:
+            domain = res_dom
+    return dns, domain
+
+
+def vpn_state_str():
+    _, out = vpn_cmd("state", timeout=10)
+    states = re.findall(r"state:\s*([A-Za-z]+)", out)
+    return states[-1].lower() if states else "disconnected"
+
+
+def disconnect():
+    vpn_cmd("disconnect", timeout=20)
+    clear_certs()
+
+
+def sanitize_log(text, secrets):
+    for s in secrets:
+        if s:
+            text = text.replace(s, "***")
+    return text
+
+
+def choose_group_input(full_out, current_group, target_group):
+    """Выбирает ввод для промпта 'Group: [current_group]':
+    Enter если уже выбрана нужная группа, иначе числовой индекс N из списка 'N) Name'."""
+    if not target_group or current_group.lower() == target_group.lower():
+        return ""
+    groups = re.findall(r"^\s*(\d+)\)\s+(.+?)\s*$", full_out, re.M)
+    for idx, name in groups:
+        if name.strip().lower() == target_group.lower():
+            return idx
+    if target_group.isdigit():
+        for idx, _name in groups:
+            if idx == target_group:
+                return idx
+    return ""
+
+
+def connect():
+    sys.stdin.reconfigure(encoding="utf-8")
+    lines = sys.stdin.read().split("\n")
+    if len(lines) < 2:
+        print("Нужны логин и пароль")
+        return 2
+    user = lines[0].strip()
+    password = lines[1]
+    otp = lines[2].strip() if len(lines) > 2 else ""
+    if not user or not user.isprintable() or len(user) > 128:
+        print("В логине есть недопустимые символы или он пустой/длиннее 128 символов")
+        return 2
+    if not password:
+        print("Пароль не должен быть пустым")
+        return 2
+
+    client = load_client()
+    cfg = cisco_conf(client)
+    server = cfg.get("server", "").strip()
+    group = (cfg.get("group") or cfg.get("authgroup") or "").strip()
+    if not server:
+        print("В client.json не указан сервер (cisco.server)")
+        return 2
+
+    if "otp" in (client.get("auth_fields") or []) and not otp:
+        print("Введите одноразовый код (2FA / OTP)")
+        return 2
+
+    render_profile(client)
+    cert_err = install_certs(client)
+    if cert_err:
+        print(cert_err)
+        return 1
+
+    if not ensure_agent():
+        print("Не удалось запустить vpnagentd")
+        return 1
+
+    vpn_cmd("disconnect", timeout=15)
+    write_preferences(server, group, user)
+
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [VPN_BIN, "-s", "connect", server],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    buf = ""
+    full_out = ""
+    sent_group = False
+    sent_user = False
+    sent_pass = False
+    sent_otp = False
+    deadline = time.time() + 75
+
+    try:
+        while time.time() < deadline:
+            r, _, _ = select.select([master_fd], [], [], 0.3)
+            if r:
+                try:
+                    chunk = os.read(master_fd, 4096).decode("utf-8", "replace")
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                full_out += chunk
+
+                tail = buf[-300:]
+                gm = re.search(r"Group:\s*\[([^\]]*)\]\s*$", tail)
+                if not sent_group and gm:
+                    ans = choose_group_input(full_out, gm.group(1).strip(), group)
+                    os.write(master_fd, (ans + "\n").encode("utf-8"))
+                    sent_group = True
+                    buf = ""
+                elif not sent_user and re.search(r"Username:\s*(?:\[.*\]\s*)?$", tail):
+                    os.write(master_fd, (user + "\n").encode("utf-8"))
+                    sent_user = True
+                    buf = ""
+                elif not sent_pass and re.search(r"(?<!Second )Password:\s*$", tail):
+                    os.write(master_fd, (password + "\n").encode("utf-8"))
+                    sent_pass = True
+                    buf = ""
+                elif not sent_otp and otp and re.search(r"(Second Password|Answer|Passcode|Response|Code|OTP)[^\n]*:\s*$", tail, re.I):
+                    os.write(master_fd, (otp + "\n").encode("utf-8"))
+                    sent_otp = True
+                    buf = ""
+                elif re.search(r"(accept\?\s*\[y/n\]|Connect Anyway\?\s*\[y/n\]):?\s*$", tail, re.I):
+                    os.write(master_fd, b"y\n")
+                    buf = ""
+
+            if proc.poll() is not None:
+                break
+            if "state: Connected" in full_out:
+                break
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    clean = sanitize_log(full_out, [password, otp])
+    del password, otp, lines
+    with open(LOG, "w", encoding="utf-8") as fh:
+        fh.write(clean)
+
+    for _ in range(25):
+        dev, addr = tun_iface_and_addr()
+        if addr and vpn_state_str() == "connected":
+            ensure_forward_rules(dev)
+            print("Подключено")
+            return 0
+        time.sleep(0.2)
+
+    disconnect()
+    print(clean[-2500:])
+    return 1
+
+
+def probe():
+    ensure_agent()
+    _, st = vpn_cmd("state", timeout=10)
+    _, hosts = vpn_cmd("hosts", timeout=10)
+    print("=== vpn state ===")
+    print(st.strip())
+    print("=== vpn hosts ===")
+    print(hosts.strip())
+    return 0
+
+
+def status():
+    st = vpn_state_str()
+    dev, addr = tun_iface_and_addr()
+    if st == "connected" and addr:
+        state = "connected"
+        dns, domain = parse_dns_and_domain()
+        nets = iface_nets(dev)
+    elif st in ("connecting", "reconnecting"):
+        state = "connecting"
+        dns, domain, nets = [], "", []
+    else:
+        state = "disconnected"
+        dns, domain, nets = [], "", []
+    print(json.dumps({
+        "state": state,
+        "vip": addr,
+        "dns": dns,
+        "domain": domain,
+        "nets": nets,
+        "sites": {},
+    }, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "connect":
+        sys.exit(connect())
+    if cmd == "disconnect":
+        disconnect()
+        print("Отключено")
+        sys.exit(0)
+    if cmd == "status":
+        sys.exit(status())
+    if cmd == "probe":
+        sys.exit(probe())
+    if cmd == "render":
+        render_profile(load_client())
+        sys.exit(0)
+    print(__doc__)
+    sys.exit(2)

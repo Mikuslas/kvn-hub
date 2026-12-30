@@ -1,0 +1,47 @@
+# KVN-HUB Docker Compose
+#
+# Environment variables (set in .env or shell):
+#   KVN_HOST_IP - IP address of the host machine (required, for DNS and routing)
+#   KVN_PORT    - Panel port (default: 8080)
+#   KVN_DIR     - Base data directory (default: /opt/kvn)
+#
+# Usage:
+#   KVN_HOST_IP=192.168.1.10 docker compose up -d
+
+services:
+  panel:
+    build:
+      context: ./panel
+      dockerfile: Dockerfile
+    container_name: kvn-panel
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${KVN_DIR:-/opt/kvn}:/opt/kvn
+    environment:
+      - KVN_HOST_IP=${KVN_HOST_IP}
+      - KVN_PORT=${KVN_PORT:-8080}
+      - KVN_DIR=${KVN_DIR:-/opt/kvn}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${KVN_PORT:-8080}/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  dns:
+    build:
+      context: ./dns
+      dockerfile: Dockerfile
+    container_name: kvn-dns
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ${KVN_DIR:-/opt/kvn}:/opt/kvn
+    environment:
+      - KVN_HOST_IP=${KVN_HOST_IP}
+      - KVN_DIR=${KVN_DIR:-/opt/kvn}
+    depends_on:
+      - panel

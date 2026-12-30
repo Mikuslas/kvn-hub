@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""kvn-ctl — управление IPsec-туннелем внутри контейнера клиента.
+
+Команды:
+  kvn-ctl render      — сгенерировать конфиги nginx из /kvn/client/client.json
+  kvn-ctl connect     — подключиться; логин, пароль и PSK читаются из stdin (3 строки)
+  kvn-ctl disconnect  — отключиться и стереть секреты из памяти charon
+  kvn-ctl status      — состояние в JSON (для панели)
+
+Настройки подключения: если в client.json есть раздел "ipsec" (клиенты, созданные и редактируемые в
+панели), swanctl.conf собирается из него (gen_conf). Иначе используется прежний шаблон swanctl.tmpl.
+
+Секреты: пишутся только во временный файл в /run/kvn (tmpfs, в памяти),
+сразу загружаются в charon и тут же удаляются. На диск и в лог не попадают.
+"""
+import base64, json, os, re, subprocess, sys, time
+
+CLIENT_DIR = "/kvn/client"
+RUN = "/run/kvn"
+CLIENT = json.load(open(os.path.join(CLIENT_DIR, "client.json"), encoding="utf-8"))
+CONN = CLIENT["id"]                      # имя подключения в swanctl
+TEMPLATE = os.path.join(CLIENT_DIR, "swanctl.tmpl")
+RESOLVED = os.path.join(RUN, "resolved.json")
+LASTLOG = os.path.join(RUN, "last.log")
+DNSFILE = os.path.join(RUN, "resolv.vpn")
+BLACKHOLE = "127.0.0.1:9"
+NOISE = re.compile(r"failed to load - |opening directory .* failed|no (authorities|pools) found")                # куда идут соединения, пока адрес неизвестен
+
+
+def sh(*cmd, timeout=60):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    # Убираем шум swanctl (необязательные плагины, пустые папки сертификатов).
+    out = "\n".join(l for l in (p.stdout + p.stderr).splitlines()
+                    if not NOISE.search(l))
+    return p.returncode, out
+
+
+def site_ips():
+    """IP сайтов: закреплённый в client.json, иначе найденный через DNS туннеля."""
+    found = {}
+    if os.path.exists(RESOLVED):
+        found = json.load(open(RESOLVED))
+    return {s["name"]: (s.get("ip") or found.get(s["name"], "")) for s in CLIENT.get("sites", [])}
+
+
+def render():
+    """Генерирует /etc/nginx/kvn/stream.conf и http.conf."""
+    ips = site_ips()
+    st = ["# Сгенерировано kvn-ctl, не редактировать вручную.",
+          "map $ssl_preread_server_name $kvn_up {"]
+    for name, ip in ips.items():
+        st.append(f"    {name} {ip + ':443' if ip else BLACKHOLE};")
+    st += [f"    default {BLACKHOLE};", "}",
+           "server { listen 443; ssl_preread on; proxy_connect_timeout 10s; proxy_pass $kvn_up; }"]
+    for p in CLIENT.get("ports", []):
+        st.append(f"server {{ listen {p['inner']}; proxy_connect_timeout 10s; proxy_timeout 12h; "
+                  f"proxy_pass {p['target']}:{p['target_port']}; }}  # {p['title']}")
+    ht = ["# Сгенерировано kvn-ctl, не редактировать вручную.",
+          "server { listen 80 default_server; return 404; }"]
+    for name, ip in ips.items():
+        if ip:
+            ht.append(f"server {{ listen 80; server_name {name}; location / {{ proxy_pass http://{ip}; "
+                      f"proxy_set_header Host $host; proxy_set_header X-Forwarded-For $remote_addr; }} }}")
+        else:
+            ht.append(f"server {{ listen 80; server_name {name}; return 503 'VPN not connected'; }}")
+    os.makedirs("/etc/nginx/kvn", exist_ok=True)
+    open("/etc/nginx/kvn/stream.conf", "w").write("\n".join(st) + "\n")
+    open("/etc/nginx/kvn/http.conf", "w").write("\n".join(ht) + "\n")
+
+
+def reload_nginx():
+    render()
+    rc, out = sh("nginx", "-t")
+    if rc == 0:
+        sh("nginx", "-s", "reload")
+    return rc, out
+
+
+def vpn_dns():
+    if not os.path.exists(DNSFILE):
+        return []
+    return re.findall(r"^nameserver\s+(\S+)", open(DNSFILE).read(), re.M)
+
+
+def resolve_sites():
+    """После подключения ищем внутренние IP сайтов через DNS-серверы туннеля."""
+    found = {}
+    servers = vpn_dns()
+    for s in CLIENT.get("sites", []):
+        if s.get("ip"):
+            continue
+        ip = ""
+        for ns in servers + [None]:          # None = обычный DNS (если шлюз не выдал свой)
+            cmd = ["dig", "+short", "+time=2", "+tries=1", s["name"], "A"]
+            if ns:
+                cmd.insert(1, "@" + ns)
+            rc, out = sh(*cmd, timeout=10)
+            ips = [l for l in out.split() if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", l)]
+            if rc == 0 and ips:
+                ip = ips[0]
+                break
+        found[s["name"]] = ip
+    json.dump(found, open(RESOLVED, "w"))
+
+
+def unload():
+    """Разорвать туннель, выгрузить подключение и стереть секреты из charon."""
+    sh("swanctl", "--terminate", "--ike", CONN, "--force", "--timeout", "5", timeout=15)
+    sh("swanctl", "--load-all", "--clear", "--noprompt", "--file", "/etc/swanctl/empty.conf")
+    for f in (RESOLVED, DNSFILE):
+        if os.path.exists(f):
+            os.remove(f)
+    reload_nginx()
+
+
+def swan_value(s):
+    """Значение для swanctl.conf: берём в двойные кавычки, чтобы логин с пробелами,
+    #, { } и обратной косой чертой (DOMAIN\\user) не сломал разбор файла."""
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+SERVER_RX = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+PAIR_RX = re.compile(r"^(aes128|aes192|aes256|3des)-(md5|sha1|sha256|sha384|sha512)$")
+DH_ALLOWED = ("modp768", "modp1024", "modp1536", "modp2048", "modp3072", "modp4096", "ecp256", "ecp384", "ecp521")
+TIME_RX = re.compile(r"^[0-9]{1,5}[smhd]$")
+TS_RX = re.compile(r"^\d+\.\d+\.\d+\.\d+/\d{1,2}$")
+
+
+def swan_list(pairs, dhs):
+    """Предложения strongSwan: каждая пара «шифр-хеш» с каждой группой DH (без DH, если групп нет)."""
+    return ",".join(f"{p}-{d}" if d else p for p in pairs for d in (dhs or [""]))
+
+
+def gen_conf(user):
+    """Собирает swanctl.conf из раздела "ipsec" в client.json (без секретов; логин подставляется).
+    Раскладка и значения те же, что в прежнем шаблоне swanctl.tmpl; комментарии — общие."""
+    c = CLIENT["ipsec"]
+    p1, p2 = c["phase1"], c["phase2"]
+    if not SERVER_RX.match(c.get("server", "")):
+        raise ValueError("не задан шлюз (сервер IPsec)")
+    for p in (p1, p2):
+        if not p["proposals"] or not all(PAIR_RX.match(x) for x in p["proposals"]):
+            raise ValueError("предложения шифрования заданы неверно")
+        if not all(d in DH_ALLOWED for d in p.get("dh", [])):
+            raise ValueError("группа DH задана неверно")
+        if not TIME_RX.match(p["rekey_time"]):
+            raise ValueError("время жизни ключа задано неверно")
+    if not p1.get("dh"):
+        raise ValueError("для фазы 1 нужна хотя бы одна группа DH")
+    v2 = int(c.get("ike_version", 1)) == 2
+    dpd = int(c.get("dpd_delay", 0))
+    ts = c.get("remote_ts") or "0.0.0.0/0"
+    if not all(TS_RX.match(x.strip()) for x in ts.split(",")):
+        raise ValueError("сети туннеля заданы неверно")
+    L = ["# Сгенерировано kvn-ctl из настроек клиента (раздел ipsec в client.json), не редактировать вручную.",
+         "# Секреты (PSK и пароль) сюда НЕ пишутся: kvn-ctl добавляет их только в памяти, на время загрузки.",
+         "connections {", f"    {CONN} {{",
+         f"        version = {2 if v2 else 1}                       # IKEv{2 if v2 else 1}"]
+    if not v2:
+        L.append(f"        aggressive = {'yes' if c.get('aggressive') else 'no'}                  # "
+                 f"{'Aggressive' if c.get('aggressive') else 'Main'} mode")
+    L += [f"        remote_addrs = {c['server']}",
+          "        vips = 0.0.0.0                    # Mode Config: шлюз выдаёт нам IP",
+          f"        proposals = {swan_list(p1['proposals'], p1['dh'])}   # Phase 1",
+          f"        encap = {'yes' if c.get('nat_t') == 'always' else 'no'}                        # NAT-T: "
+          f"{'всегда UDP-инкапсуляция' if c.get('nat_t') == 'always' else 'включится сам, если нужен'}"]
+    if dpd > 0:
+        L.append(f"        dpd_delay = {dpd}s                   # DPD")
+    L += ["        fragmentation = yes",
+          f"        rekey_time = {p1['rekey_time']}",
+          "        local-1 {", "            auth = psk"]
+    if c.get("local_id"):
+        L.append(f"            id = {swan_value(c['local_id'])}                    # Local ID")
+    L += ["        }", "        local-2 {"]
+    if v2:
+        L += ["            auth = eap-mschapv2", f"            eap_id = {swan_value(user)}"]
+    else:
+        L += ["            auth = xauth", f"            xauth_id = {swan_value(user)}"]
+    L += ["        }", "        remote-1 {", "            auth = psk", "            id = %any", "        }",
+          "        children {", f"            {CONN} {{",
+          f"                remote_ts = {ts}",
+          f"                esp_proposals = {swan_list(p2['proposals'], p2['dh'] if p2.get('pfs') else [])}  # Phase 2"
+          + (", PFS" if p2.get("pfs") else ""),
+          f"                rekey_time = {p2['rekey_time']}",
+          "                dpd_action = clear", "                start_action = none", "                close_action = none",
+          "            }", "        }", "    }", "}"]
+    return "\n".join(L) + "\n"
+
+
+def base_conf(user):
+    if CLIENT.get("ipsec"):
+        return gen_conf(user)
+    return open(TEMPLATE, encoding="utf-8").read().replace("%XAUTH_ID%", swan_value(user))
+
+
+def b64(s):
+    return "0s" + base64.b64encode(s.encode("utf-8")).decode()
+
+
+def connect():
+    sys.stdin.reconfigure(encoding="utf-8")   # логин может быть кириллицей; не зависим от локали контейнера
+    lines = sys.stdin.read().split("\n")
+    if len(lines) < 3:
+        print("Нужны логин, пароль и PSK")
+        return 2
+    user, password, psk = lines[0].strip(), lines[1], lines[2]
+    if not user.isprintable() or len(user) > 128:
+        print("В логине есть недопустимые символы (управляющие, перевод строки) или он длиннее 128 символов")
+        return 2
+    if not password or not psk:
+        print("Пароль и PSK не должны быть пустыми")
+        return 2
+    unload()                                  # на всякий случай: чистый старт
+    try:
+        conf = base_conf(user)
+    except ValueError as ex:
+        print("Настройки IPsec: " + str(ex))
+        return 2
+    kind = "eap" if (CLIENT.get("ipsec") and int(CLIENT["ipsec"].get("ike_version", 1)) == 2) else "xauth"
+    conf += ("\nsecrets {\n"
+             f"    ike-{CONN} {{\n        secret = {b64(psk)}\n    }}\n"
+             f"    {kind}-{CONN} {{\n        id = {swan_value(user)}\n        secret = {b64(password)}\n    }}\n"
+             "}\n")
+    path = os.path.join(RUN, "load.conf")
+    old = os.umask(0o077)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(conf)
+        rc, out = sh("swanctl", "--load-all", "--clear", "--noprompt", "--file", path)
+    finally:
+        os.umask(old)
+        if os.path.exists(path):
+            os.remove(path)                   # секреты остались только в памяти charon
+        del conf, password, psk
+    if rc != 0:
+        open(LASTLOG, "w").write(out)
+        print("Не удалось загрузить конфигурацию strongSwan:\n" + out[-1500:])
+        unload()
+        return 1
+    rc, out = sh("swanctl", "--initiate", "--child", CONN, "--timeout", "40",
+                 "--loglevel", "1", timeout=60)
+    open(LASTLOG, "w").write(out)
+    if rc != 0:
+        unload()
+        print(out[-2500:])
+        return 1
+    time.sleep(1)
+    resolve_sites()
+    reload_nginx()
+    print("Подключено")
+    return 0
+
+
+def status():
+    rc, sas = sh("swanctl", "--list-sas", "--ike", CONN, timeout=10)
+    if "ESTABLISHED" in sas and "INSTALLED" in sas:
+        state = "connected"
+    elif CONN + ":" in sas:
+        state = "connecting"
+    else:
+        state = "disconnected"
+    rc, a = sh("ip", "-4", "-o", "addr", "show", "dev", "eth0", timeout=5)
+    addrs = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)/(\d+)", a)
+    # Виртуальный IP от шлюза — дополнительный адрес /32 на eth0.
+    vips = [ip for ip, pfx in addrs if pfx == "32"]
+    # Remote networks routed through the tunnel (lines like "remote 10.0.0.0/8").
+    nets = sorted(set(re.findall(r"^\s+remote\s+(\d+\.\d+\.\d+\.\d+/\d+(?:\s+\d.*)?)$", sas, re.M)))
+    print(json.dumps({"state": state, "vip": vips[0] if vips else "",
+                      "dns": vpn_dns(), "sites": site_ips(), "nets": nets}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "render":
+        render(); sys.exit(0)
+    if cmd == "genconf":                          # для проверки: показать конфиг без секретов (логин — как аргумент)
+        sys.stdout.write(base_conf(sys.argv[2] if len(sys.argv) > 2 else "USER")); sys.exit(0)
+    if cmd == "connect":
+        sys.exit(connect())
+    if cmd == "disconnect":
+        unload(); print("Отключено"); sys.exit(0)
+    if cmd == "status":
+        sys.exit(status())
+    print(__doc__); sys.exit(2)

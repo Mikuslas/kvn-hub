@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""kvn-ctl — управление туннелем Kerio Control VPN внутри контейнера клиента.
+
+Тот же интерфейс, что у других контейнеров, поэтому панель работает с ним одинаково:
+  kvn-ctl connect     — подключиться; логин и пароль читаются из stdin (2 строки)
+  kvn-ctl disconnect  — отключиться и стереть настройки с паролем
+  kvn-ctl status      — состояние в JSON (для панели и kvn-dns)
+
+Сервер, порт и отпечаток сертификата берутся из /kvn/client/client.json (раздел kerio),
+их задают в панели.
+
+Пароль. Официальный клиент Kerio (kvpncsvc) читает пароль только из файла
+/etc/kerio-kvc.conf. В этом образе это ссылка на /run/kvn/kerio-kvc.conf, а /run/kvn —
+tmpfs (оперативная память контейнера, права 700, только root). Файл создаётся при
+нажатии «Подключить», нужен клиенту Kerio для автоматического переподключения при
+обрыве и стирается при «Отключить», при выключении клиента и при остановке
+контейнера. На диск (ни хоста, ни контейнера) пароль не пишется.
+Журналы Kerio тоже лежат в /run/kvn/logs; панели они отдаются с вырезанным паролем.
+"""
+import ipaddress, json, os, re, signal, subprocess, sys, time
+from xml.sax.saxutils import escape
+
+CLIENT_DIR = "/kvn/client"
+RUN = "/run/kvn"
+CONF = os.path.join(RUN, "kerio-kvc.conf")     # настройки с паролем (только tmpfs)
+ETC_CONF = "/etc/kerio-kvc.conf"                # ссылка на CONF (так ждёт kvpncsvc)
+LIBDIR = os.path.join(RUN, "lib")
+LOGDIR = os.path.join(RUN, "logs")
+LAST = os.path.join(RUN, "last.log")            # лог последнего подключения (без пароля)
+INFO = os.path.join(RUN, "kerio.json")          # что выдал сервер: DNS
+DAEMON = "/usr/sbin/kvpncsvc"
+IFACE = "kvnet"
+FP_RX = re.compile(r"^([0-9A-F]{2}:){15}[0-9A-F]{2}$")       # MD5, как показывает Kerio
+
+
+def client():
+    with open(os.path.join(CLIENT_DIR, "client.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def daemon_pids():
+    out = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if os.readlink(f"/proc/{d}/exe") == DAEMON:
+                    out.append(int(d))
+            except OSError:
+                pass
+    return out
+
+
+def iface_addr():
+    p = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", IFACE], capture_output=True, text=True)
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", p.stdout)
+    return m.group(1) if m else ""
+
+
+def iface_nets():
+    """Сети, которые клиент Kerio направил в туннель (маршруты через kvnet)."""
+    p = subprocess.run(["ip", "-4", "route", "show", "dev", IFACE], capture_output=True, text=True)
+    nets = []
+    for line in p.stdout.splitlines():
+        tok = line.split()[0] if line.split() else ""
+        try:
+            n = ipaddress.ip_network(tok, strict=False)
+        except ValueError:
+            continue                                  # "default" и прочее не сеть
+        if n.prefixlen < 32 or n.prefixlen == 32:
+            nets.append(str(n))
+    return sorted(set(nets))
+
+
+def read_logs():
+    text = ""
+    for name in ("error.log", "debug.log"):
+        p = os.path.join(LOGDIR, name)
+        if os.path.exists(p):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text += f.read()
+    return text
+
+
+def redact(text, secrets):
+    """Вырезает пароль (и его запись в файле настроек) из текста лога."""
+    for s in secrets:
+        if s:
+            text = text.replace(s, "********")
+    return "\n".join(l for l in text.splitlines() if not re.search(r"passw", l, re.I) or "********" in l
+                     or re.search(r"wrong password|authentication failed", l, re.I))
+
+
+def wipe_conf():
+    """Стирает файл с паролем. Если kvpncsvc заменил ссылку настоящим файлом, убираем и его."""
+    for p in (CONF, ETC_CONF):
+        try:
+            if os.path.islink(p):
+                continue
+            if os.path.exists(p):
+                size = os.path.getsize(p)
+                with open(p, "r+b") as f:
+                    f.write(b"\0" * size)
+                os.remove(p)
+        except OSError:
+            pass
+    if not os.path.islink(ETC_CONF):
+        try:
+            os.symlink(CONF, ETC_CONF)
+        except OSError:
+            pass
+
+
+def disconnect():
+    for p in daemon_pids():
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(100):
+        if not daemon_pids():
+            break
+        time.sleep(0.1)
+    for p in daemon_pids():
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+    wipe_conf()
+    # Kerio подменяет /etc/resolv.conf контейнера и сохраняет прежний рядом — возвращаем.
+    bak = "/etc/resolv.conf.kvpnbackup"
+    if os.path.exists(bak):
+        try:
+            with open(bak) as src, open("/etc/resolv.conf", "w") as dst:
+                dst.write(src.read())
+            os.remove(bak)
+        except OSError:
+            pass
+    for f in (INFO,):
+        if os.path.exists(f):
+            os.remove(f)
+
+
+def write_conf(k, user, password):
+    xor = "".join(f"{b ^ 85:02x}" for b in password.encode("utf-8"))   # так же, как пишет мастер Kerio
+    body = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n  <connections>\n    <connection type=\"persistent\">\n"
+            f"      <server>{escape(k['server'])}</server>\n"
+            f"      <port>{int(k.get('port') or 4090)}</port>\n"
+            f"      <username>{escape(user)}</username>\n"
+            f"      <password>XOR:{xor}</password>\n"
+            f"      <fingerprint>{escape(k['fingerprint'])}</fingerprint>\n"
+            "      <active>1</active>\n    </connection>\n  </connections>\n</config>\n")
+    old = os.umask(0o077)
+    try:
+        fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+    finally:
+        os.umask(old)
+    return xor
+
+
+FAIL_RX = re.compile(r"authentication failed|wrong password|fingerprint (mismatch|does not match)|"
+                     r"Can't resolve host|Cant resolve host|Unable to establish|protocol version|"
+                     r"client authentication failed|Login failed|Invalid user|Account .*disabled", re.I)
+
+
+def connect():
+    sys.stdin.reconfigure(encoding="utf-8")   # логин может быть кириллицей; не зависим от локали контейнера
+    lines = sys.stdin.read().split("\n")
+    if len(lines) < 2:
+        print("Нужны логин и пароль")
+        return 2
+    user, password = lines[0].strip(), lines[1]
+    if not user.isprintable() or len(user) > 128:
+        print("В логине есть недопустимые символы (управляющие, перевод строки) или он длиннее 128 символов")
+        return 2
+    if not password:
+        print("Пароль не должен быть пустым")
+        return 2
+    k = client().get("kerio") or {}
+    if not k.get("server"):
+        print("Не задан сервер Kerio (раздел настроек клиента в панели)")
+        return 2
+    if not FP_RX.match(k.get("fingerprint") or ""):
+        print("Не принят отпечаток сертификата сервера: нажмите «Получить отпечаток» и «Принять» в панели")
+        return 2
+    disconnect()                                   # чистый старт
+    os.makedirs(LOGDIR, exist_ok=True)
+    os.makedirs(LIBDIR, exist_ok=True)
+    for name in os.listdir(LOGDIR):               # журналы прошлой попытки не нужны
+        os.remove(os.path.join(LOGDIR, name))
+    try:
+        os.symlink(LOGDIR, os.path.join(LIBDIR, "logs"))
+    except FileExistsError:
+        pass
+    xor = write_conf(k, user, password)
+    secrets = [password, xor]
+    del lines
+    out = open(os.path.join(RUN, "kvpncsvc.out"), "w")
+    subprocess.Popen([DAEMON, LIBDIR], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                     start_new_session=True)
+    ok, deadline = False, time.time() + 60
+    while time.time() < deadline:
+        time.sleep(1)
+        if iface_addr():
+            ok = True
+            break
+        if FAIL_RX.search(read_logs()):
+            time.sleep(1)
+            break
+        if not daemon_pids():
+            break
+    text = redact(read_logs() + open(os.path.join(RUN, "kvpncsvc.out"), errors="replace").read(), secrets)
+    with open(LAST, "w", encoding="utf-8") as f:
+        f.write(text[-20000:])
+    if ok:
+        dns = re.findall(r"Creating new VPN connection: .*?DNS ([\d.]+), ([\d.]+)", text)
+        servers = [x for x in (dns[-1] if dns else ()) if x and x != "0.0.0.0"]
+        with open(INFO, "w") as f:
+            json.dump({"dns": servers}, f)
+        del password, secrets
+        print("Подключено")
+        return 0
+    disconnect()
+    del password, secrets
+    print(text[-2500:] if text.strip() else "Клиент Kerio не подключился за 60 секунд (журнал пуст).")
+    return 1
+
+
+def status():
+    pids = daemon_pids()
+    addr = iface_addr() if pids else ""
+    info = {}
+    if pids and os.path.exists(INFO):
+        try:
+            info = json.load(open(INFO))
+        except ValueError:
+            pass
+    dns = info.get("dns") or []
+    if pids and addr and not dns:                  # запасной путь: что Kerio записал в resolv.conf
+        try:
+            dns = [l.split()[1] for l in open("/etc/resolv.conf") if l.startswith("nameserver")
+                   and not l.split()[1].startswith("127.")]
+        except (OSError, IndexError):
+            dns = []
+    state = "connected" if pids and addr else ("connecting" if pids else "disconnected")
+    print(json.dumps({"state": state, "vip": addr, "dns": dns if state == "connected" else [],
+                      "nets": iface_nets() if state == "connected" else [], "sites": {}}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "connect":
+        sys.exit(connect())
+    if cmd == "disconnect":
+        disconnect(); print("Отключено"); sys.exit(0)
+    if cmd == "status":
+        sys.exit(status())
+    if cmd == "render":
+        sys.exit(0)
+    print(__doc__); sys.exit(2)

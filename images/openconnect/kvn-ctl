@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""kvn-ctl — управление туннелем AnyConnect (OpenConnect) внутри контейнера клиента.
+
+Тот же интерфейс, что у IPsec-контейнеров, поэтому панель работает с ним одинаково:
+  kvn-ctl connect     — подключиться; логин и пароль читаются из stdin (2 строки)
+  kvn-ctl disconnect  — отключиться
+  kvn-ctl status      — состояние в JSON (для панели и kvn-dns)
+  kvn-ctl probe       — проверить связь со шлюзом без логина (показать форму входа)
+
+Секреты: пароль передаётся openconnect через stdin (pipe) и нигде не сохраняется.
+После входа openconnect держит в памяти только cookie сессии.
+Сертификат клиента (если нужен) лежит в /kvn/client/secret (только root, только чтение).
+"""
+import json, os, re, signal, subprocess, sys, time
+
+CLIENT_DIR = "/kvn/client"
+RUN = "/run/kvn"
+CLIENT = json.load(open(os.path.join(CLIENT_DIR, "client.json"), encoding="utf-8"))
+OC = CLIENT.get("openconnect", {})
+PIDFILE = os.path.join(RUN, "openconnect.pid")
+LOG = os.path.join(RUN, "openconnect.log")      # лог openconnect (без паролей)
+ENVF = os.path.join(RUN, "oc.env")              # что прислал шлюз (пишет kvn-oc-script)
+TUN = "tun0"
+
+
+def base_cmd():
+    """Общие параметры openconnect из client.json."""
+    cmd = ["openconnect", "--protocol=anyconnect", "--non-inter", "--timestamp",
+           "--useragent", OC.get("useragent", "AnyConnect Linux_64 4.9.03047")]
+    if OC.get("authgroup"):
+        cmd += ["--authgroup", OC["authgroup"]]
+    for key, opt in (("cert", "-c"), ("key", "-k")):
+        if OC.get(key):
+            cmd += [opt, os.path.join(CLIENT_DIR, OC[key])]
+    if OC.get("servercert"):
+        cmd += ["--servercert", OC["servercert"]]
+    return cmd
+
+
+def pid():
+    try:
+        p = int(open(PIDFILE).read().strip())
+        os.kill(p, 0)
+        return p
+    except (OSError, ValueError):
+        return None
+
+
+def tun_addr():
+    p = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", TUN], capture_output=True, text=True)
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", p.stdout)
+    return m.group(1) if m else ""
+
+
+def read_env():
+    out = {}
+    if os.path.exists(ENVF):
+        for line in open(ENVF):
+            k, _, v = line.rstrip("\n").partition("=")
+            out.setdefault(k, []).append(v)
+    return out
+
+
+def disconnect():
+    p = pid()
+    if p:
+        os.kill(p, signal.SIGTERM)          # openconnect сообщает шлюзу о выходе
+        for _ in range(50):
+            time.sleep(0.1)
+            if not pid():
+                break
+        else:
+            os.kill(p, signal.SIGKILL)
+    for f in (PIDFILE, ENVF):
+        if os.path.exists(f):
+            os.remove(f)
+
+
+def connect():
+    sys.stdin.reconfigure(encoding="utf-8")   # логин может быть кириллицей; не зависим от локали контейнера
+    lines = sys.stdin.read().split("\n")
+    if len(lines) < 2:
+        print("Нужны логин и пароль")
+        return 2
+    user, password = lines[0].strip(), lines[1]
+    if not user.isprintable() or len(user) > 128:
+        print("В логине есть недопустимые символы (управляющие, перевод строки) или он длиннее 128 символов")
+        return 2
+    if not password:
+        print("Пароль не должен быть пустым")
+        return 2
+    disconnect()                             # чистый старт
+    cmd = base_cmd() + ["--user", user, "--passwd-on-stdin",
+                        "--interface", TUN, "--script", "/usr/local/bin/kvn-oc-script",
+                        "--pid-file", PIDFILE, "--background", OC["server"]]
+    log = open(LOG, "w", encoding="utf-8")
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8")
+    try:
+        proc.stdin.write(password + "\n")
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    del password, lines
+    try:
+        rc = proc.wait(timeout=80)           # с --background процесс выходит, когда туннель поднят
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = 124
+    for _ in range(50):                      # ждём, пока скрипт настроит tun0
+        if rc != 0 or (tun_addr() and os.path.exists(ENVF)):
+            break
+        time.sleep(0.2)
+    text = open(LOG).read()
+    if rc == 0 and pid() and tun_addr():
+        print("Подключено")
+        return 0
+    disconnect()
+    print(text[-2500:])
+    return 1
+
+
+def probe():
+    """Связь со шлюзом без логина: openconnect получит форму входа и остановится."""
+    cmd = base_cmd() + ["--authenticate", OC["server"]]
+    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40)
+    print((p.stdout + p.stderr)[-4000:])
+    return 0
+
+
+def status():
+    env = read_env()
+    p = pid()
+    addr = tun_addr()
+    if p and addr:
+        state = "connected"
+    elif p:
+        state = "connecting"
+    else:
+        state = "disconnected"
+    print(json.dumps({"state": state, "vip": addr, "dns": env.get("DNS", []) if p else [],
+                      "domain": (env.get("DOMAIN") or [""])[0],
+                      "nets": env.get("NET", []) if p else [], "sites": {}}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "connect":
+        sys.exit(connect())
+    if cmd == "disconnect":
+        disconnect(); print("Отключено"); sys.exit(0)
+    if cmd == "status":
+        sys.exit(status())
+    if cmd == "probe":
+        sys.exit(probe())
+    if cmd == "render":
+        sys.exit(0)
+    print(__doc__); sys.exit(2)
